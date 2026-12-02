@@ -1,0 +1,1035 @@
+===== core\auth.php =====
+<?php
+declare(strict_types=1);
+
+if (session_status() !== PHP_SESSION_ACTIVE) {
+    session_set_cookie_params([
+        'httponly' => true,
+        'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+        'samesite' => 'Lax',
+        'path' => '/',
+    ]);
+    session_start();
+}
+
+function isLoggedIn(): bool
+{
+    return isset($_SESSION['user_id']) && filter_var($_SESSION['user_id'], FILTER_VALIDATE_INT) !== false;
+}
+
+function requireLogin(string $loginPath = 'login.php'): void
+{
+    if (!isLoggedIn()) {
+        header('Location: ' . $loginPath);
+        exit;
+    }
+}
+
+function currentUserId(): int
+{
+    return isLoggedIn() ? (int) $_SESSION['user_id'] : 0;
+}
+
+function e(mixed $value): string
+{
+    return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function csrfToken(): string
+{
+    if (empty($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+function verifyCsrfToken(): bool
+{
+    return isset($_POST['csrf_token'], $_SESSION['csrf_token'])
+        && is_string($_POST['csrf_token'])
+        && hash_equals($_SESSION['csrf_token'], $_POST['csrf_token']);
+}
+
+function requestCode(array $allowed): string
+{
+    foreach (['success', 'error'] as $key) {
+        $value = $_GET[$key] ?? null;
+        if (is_string($value) && in_array($value, $allowed, true)) {
+            return $value;
+        }
+    }
+    return '';
+}
+
+
+===== core\dbConfig.php =====
+<?php
+declare(strict_types=1);
+
+$host = getenv('DB_HOST') ?: '127.0.0.1';
+$database = getenv('DB_NAME') ?: 'euxcos_lipstick_shop';
+$username = getenv('DB_USER') ?: 'root';
+$password = getenv('DB_PASS') ?: '';
+$dsn = "mysql:host={$host};dbname={$database};charset=utf8mb4";
+
+$pdo = new PDO($dsn, $username, $password, [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    PDO::ATTR_EMULATE_PREPARES => false,
+]);
+$pdo->exec("SET time_zone = '+08:00'");
+
+
+===== core\handleForms.php =====
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    header('Allow: POST');
+    exit('Method not allowed.');
+}
+
+$action = $_POST['action'] ?? '';
+if (!in_array($action, ['register', 'login'], true)) {
+    requireLogin('../login.php');
+}
+if (!verifyCsrfToken()) {
+    $page = $action === 'register' ? 'register.php' : 'index.php';
+    header('Location: ../' . $page . '?error=error_csrf');
+    exit;
+}
+
+require_once __DIR__ . '/dbConfig.php';
+require_once __DIR__ . '/models.php';
+
+function formRedirect(string $page, string $code): never
+{
+    $separator = str_contains($page, '?') ? '&' : '?';
+    $parameter = str_starts_with($code, 'error_') ? 'error=' : 'success=';
+    header('Location: ../' . $page . $separator . $parameter . rawurlencode($code));
+    exit;
+}
+
+function field(string $key): string
+{
+    return trim((string) ($_POST[$key] ?? ''));
+}
+
+function validDate(string $value): bool
+{
+    $date = DateTime::createFromFormat('!Y-m-d', $value);
+    return $date !== false && $date->format('Y-m-d') === $value;
+}
+
+function productFormData(): array|false
+{
+    $price = filter_var(field('price'), FILTER_VALIDATE_FLOAT);
+    $stock = filter_var(field('stock'), FILTER_VALIDATE_INT);
+    $data = [
+        'product_name' => field('product_name'),
+        'shade' => field('shade'),
+        'finish' => field('finish'),
+        'price' => $price,
+        'stock' => $stock,
+        'description' => field('description'),
+        'added_by' => currentUserId(),
+        'last_updated_by' => currentUserId(),
+    ];
+    if ($data['product_name'] === '' || strlen($data['product_name']) > 120
+        || $data['shade'] === '' || strlen($data['shade']) > 80
+        || !in_array($data['finish'], ['Matte', 'Satin', 'Gloss', 'Cream'], true)
+        || $price === false || $price < 0 || $price > 999999.99
+        || $stock === false || $stock < 0 || $stock > 1000000
+        || strlen($data['description']) > 2000) {
+        return false;
+    }
+    return $data;
+}
+
+function orderFormData(): array|false
+{
+    $productId = filter_var($_POST['product_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $quantity = filter_var(field('quantity'), FILTER_VALIDATE_INT);
+    $data = [
+        'product_id' => $productId,
+        'customer_name' => field('customer_name'),
+        'customer_email' => strtolower(field('customer_email')),
+        'quantity' => $quantity,
+        'order_date' => field('order_date'),
+        'status' => field('status'),
+        'added_by' => currentUserId(),
+        'last_updated_by' => currentUserId(),
+    ];
+    if (!$productId || $data['customer_name'] === '' || strlen($data['customer_name']) > 120
+        || strlen($data['customer_email']) > 100 || !filter_var($data['customer_email'], FILTER_VALIDATE_EMAIL)
+        || $quantity === false || $quantity < 1 || $quantity > 1000000
+        || !validDate($data['order_date'])
+        || !in_array($data['status'], ['Pending', 'Paid', 'Fulfilled', 'Cancelled'], true)) {
+        return false;
+    }
+    return $data;
+}
+
+try {
+    switch ($action) {
+        case 'register':
+            $data = [
+                'username' => field('username'),
+                'first_name' => field('first_name'),
+                'last_name' => field('last_name'),
+                'email' => strtolower(field('email')),
+                'password' => (string) ($_POST['password'] ?? ''),
+                'address' => field('address'),
+                'age' => field('age'),
+                'phone' => field('phone'),
+            ];
+            if (strlen($data['username']) < 3 || strlen($data['username']) > 50
+                || $data['first_name'] === '' || strlen($data['first_name']) > 100
+                || $data['last_name'] === '' || strlen($data['last_name']) > 100
+                || strlen($data['email']) > 100 || !filter_var($data['email'], FILTER_VALIDATE_EMAIL)
+                || strlen($data['password']) < 8 || strlen($data['address']) > 255
+                || !ctype_digit($data['age']) || (int) $data['age'] < 1 || (int) $data['age'] > 120
+                || strlen($data['phone']) > 30) {
+                formRedirect('register.php', 'error_invalid');
+            }
+            $data['password'] = password_hash($data['password'], PASSWORD_DEFAULT);
+            $data['age'] = (int) $data['age'];
+            $data['address'] = $data['address'] ?: null;
+            $data['phone'] = $data['phone'] ?: null;
+            createUser($pdo, $data);
+            formRedirect('login.php', 'registered');
+
+        case 'login':
+            $login = field('login');
+            $user = $login !== '' ? findUserForLogin($pdo, $login) : null;
+            if (!$user || !password_verify((string) ($_POST['password'] ?? ''), $user['password'])) {
+                formRedirect('login.php', 'error_credentials');
+            }
+            session_regenerate_id(true);
+            $_SESSION['user_id'] = (int) $user['id'];
+            $_SESSION['username'] = $user['username'];
+            formRedirect('index.php', 'welcome');
+
+        case 'product_create':
+            $data = productFormData();
+            if ($data === false) {
+                formRedirect('index.php', 'error_invalid');
+            }
+            insertProduct($pdo, $data);
+            formRedirect('index.php', 'product_added');
+
+        case 'product_update':
+            $id = filter_var($_POST['product_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            $data = productFormData();
+            if (!$id || $data === false) {
+                formRedirect('index.php', 'error_invalid');
+            }
+            $data['id'] = $id;
+            $data['user_id'] = currentUserId();
+            formRedirect('index.php', updateProduct($pdo, $data) ? 'product_updated' : 'error_missing');
+
+        case 'order_create':
+            $data = orderFormData();
+            if ($data === false || !findProduct($pdo, (int) $data['product_id'])) {
+                formRedirect('orders.php', 'error_invalid');
+            }
+            insertOrder($pdo, $data);
+            formRedirect('orders.php', 'order_added');
+
+        case 'order_update':
+            $id = filter_var($_POST['order_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            $data = orderFormData();
+            if (!$id || $data === false || !findProduct($pdo, (int) $data['product_id'])) {
+                formRedirect('orders.php', 'error_invalid');
+            }
+            $data['id'] = $id;
+            $data['user_id'] = currentUserId();
+            formRedirect('orders.php', updateOrder($pdo, $data) ? 'order_updated' : 'error_missing');
+
+        case 'product_delete':
+            $id = filter_var($_POST['product_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if (!$id) {
+                formRedirect('index.php', 'error_invalid');
+            }
+            softDeleteProduct($pdo, $id, currentUserId());
+            formRedirect('index.php', 'product_deleted');
+
+        case 'order_delete':
+            $id = filter_var($_POST['order_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if (!$id || !softDeleteOrder($pdo, $id, currentUserId())) {
+                formRedirect('orders.php', 'error_missing');
+            }
+            formRedirect('orders.php', 'order_deleted');
+
+        case 'logout':
+            $_SESSION = [];
+            if (ini_get('session.use_cookies')) {
+                $params = session_get_cookie_params();
+                setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
+            }
+            session_destroy();
+            header('Location: ../login.php');
+            exit;
+
+        default:
+            formRedirect('index.php', 'error_invalid');
+    }
+} catch (PDOException $exception) {
+    if ($exception->getCode() === '23000') {
+        formRedirect($action === 'register' ? 'register.php' : ($action === 'order_create' || $action === 'order_update' ? 'orders.php' : 'index.php'), 'error_duplicate');
+    }
+    error_log($exception->getMessage());
+    formRedirect('index.php', 'error_general');
+} catch (Throwable $exception) {
+    error_log($exception->getMessage());
+    formRedirect('index.php', 'error_general');
+}
+
+
+===== core\header.php =====
+<?php
+declare(strict_types=1);
+require_once __DIR__ . '/auth.php';
+requireLogin();
+?>
+<header class="topbar">
+    <a class="brand" href="index.php"><span class="brand-mark">EL</span><span>Euxcos Lipstick Shop<small>PRODUCT & ORDER MANAGER</small></span></a>
+    <nav><a href="index.php">Products</a><a href="orders.php">Orders</a><a href="deleted.php">Deleted Records</a></nav>
+    <div class="account">
+        <span>Signed in as <strong><?= e($_SESSION['username'] ?? 'Unknown') ?></strong></span>
+        <form action="core/handleForms.php" method="post" class="inline-form" onsubmit="return confirm('Are you sure you want to log out?');">
+            <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>">
+            <input type="hidden" name="action" value="logout">
+            <button class="button button-outline button-small" type="submit">Logout</button>
+        </form>
+    </div>
+</header>
+
+
+===== core\models.php =====
+<?php
+declare(strict_types=1);
+
+function findUserForLogin(PDO $pdo, string $login): ?array
+{
+    $stmt = $pdo->prepare('SELECT id, username, password FROM users WHERE username = :username OR email = :email LIMIT 1');
+    $stmt->execute(['username' => $login, 'email' => $login]);
+    return $stmt->fetch() ?: null;
+}
+
+function createUser(PDO $pdo, array $data): void
+{
+    $stmt = $pdo->prepare('INSERT INTO users (username, first_name, last_name, email, password, address, age, phone)
+        VALUES (:username, :first_name, :last_name, :email, :password, :address, :age, :phone)');
+    $stmt->execute($data);
+}
+
+function activeProducts(PDO $pdo): array
+{
+    $sql = "SELECT p.id, p.product_name, p.shade, p.finish, p.price, p.stock, p.description, p.last_updated,
+                   COALESCE(a.username, 'Unknown') AS added_by_name,
+                   COALESCE(u.username, 'Unknown') AS last_updated_by_name,
+                   (SELECT COUNT(*) FROM orders o WHERE o.product_id = p.id AND o.deleted_at IS NULL) AS order_count
+            FROM products p
+            LEFT JOIN users a ON a.id = p.added_by
+            LEFT JOIN users u ON u.id = p.last_updated_by
+            WHERE p.deleted_at IS NULL
+            ORDER BY p.product_name, p.shade";
+    return $pdo->query($sql)->fetchAll();
+}
+
+function findProduct(PDO $pdo, int $id): ?array
+{
+    $stmt = $pdo->prepare('SELECT id, product_name, shade, finish, price, stock, description
+                           FROM products WHERE id = ? AND deleted_at IS NULL');
+    $stmt->execute([$id]);
+    return $stmt->fetch() ?: null;
+}
+
+function insertProduct(PDO $pdo, array $data): void
+{
+    $stmt = $pdo->prepare('INSERT INTO products
+        (product_name, shade, finish, price, stock, description, added_by, last_updated_by)
+        VALUES (:product_name, :shade, :finish, :price, :stock, :description, :added_by, :last_updated_by)');
+    $stmt->execute($data);
+}
+
+function updateProduct(PDO $pdo, array $data): bool
+{
+    $stmt = $pdo->prepare('UPDATE products
+        SET product_name = :product_name, shade = :shade, finish = :finish, price = :price,
+            stock = :stock, description = :description, last_updated_by = :user_id
+        WHERE id = :id AND deleted_at IS NULL');
+    $stmt->execute([
+        'product_name' => $data['product_name'],
+        'shade' => $data['shade'],
+        'finish' => $data['finish'],
+        'price' => $data['price'],
+        'stock' => $data['stock'],
+        'description' => $data['description'],
+        'user_id' => $data['user_id'],
+        'id' => $data['id'],
+    ]);
+    if ($stmt->rowCount() > 0) {
+        return true;
+    }
+    $check = $pdo->prepare('SELECT 1 FROM products WHERE id = ? AND deleted_at IS NULL');
+    $check->execute([$data['id']]);
+    return (bool) $check->fetchColumn();
+}
+
+function activeOrders(PDO $pdo): array
+{
+    $sql = "SELECT o.id, o.product_id, o.customer_name, o.customer_email, o.quantity, o.order_date,
+                   o.status, o.last_updated, p.product_name, p.shade, p.price,
+                   COALESCE(a.username, 'Unknown') AS added_by_name,
+                   COALESCE(u.username, 'Unknown') AS last_updated_by_name
+            FROM orders o
+            INNER JOIN products p ON p.id = o.product_id
+            LEFT JOIN users a ON a.id = o.added_by
+            LEFT JOIN users u ON u.id = o.last_updated_by
+            WHERE o.deleted_at IS NULL AND p.deleted_at IS NULL
+            ORDER BY o.order_date DESC, o.id DESC";
+    return $pdo->query($sql)->fetchAll();
+}
+
+function findOrder(PDO $pdo, int $id): ?array
+{
+    $stmt = $pdo->prepare('SELECT id, product_id, customer_name, customer_email, quantity, order_date, status
+                           FROM orders WHERE id = ? AND deleted_at IS NULL');
+    $stmt->execute([$id]);
+    return $stmt->fetch() ?: null;
+}
+
+function insertOrder(PDO $pdo, array $data): void
+{
+    $stmt = $pdo->prepare('INSERT INTO orders
+        (product_id, customer_name, customer_email, quantity, order_date, status, added_by, last_updated_by)
+        VALUES (:product_id, :customer_name, :customer_email, :quantity, :order_date, :status, :added_by, :last_updated_by)');
+    $stmt->execute($data);
+}
+
+function updateOrder(PDO $pdo, array $data): bool
+{
+    $stmt = $pdo->prepare('UPDATE orders
+        SET product_id = :product_id, customer_name = :customer_name, customer_email = :customer_email,
+            quantity = :quantity, order_date = :order_date, status = :status, last_updated_by = :user_id
+        WHERE id = :id AND deleted_at IS NULL');
+    $stmt->execute([
+        'product_id' => $data['product_id'],
+        'customer_name' => $data['customer_name'],
+        'customer_email' => $data['customer_email'],
+        'quantity' => $data['quantity'],
+        'order_date' => $data['order_date'],
+        'status' => $data['status'],
+        'user_id' => $data['user_id'],
+        'id' => $data['id'],
+    ]);
+    if ($stmt->rowCount() > 0) {
+        return true;
+    }
+    $check = $pdo->prepare('SELECT 1 FROM orders WHERE id = ? AND deleted_at IS NULL');
+    $check->execute([$data['id']]);
+    return (bool) $check->fetchColumn();
+}
+
+function softDeleteProduct(PDO $pdo, int $id, int $userId): void
+{
+    $pdo->beginTransaction();
+    try {
+        $stmt = $pdo->prepare('UPDATE orders SET deleted_by = ?, deleted_at = CURRENT_TIMESTAMP
+                               WHERE product_id = ? AND deleted_at IS NULL');
+        $stmt->execute([$userId, $id]);
+        $stmt = $pdo->prepare('UPDATE products SET deleted_by = ?, deleted_at = CURRENT_TIMESTAMP
+                               WHERE id = ? AND deleted_at IS NULL');
+        $stmt->execute([$userId, $id]);
+        if ($stmt->rowCount() !== 1) {
+            throw new RuntimeException('Product not found.');
+        }
+        $pdo->commit();
+    } catch (Throwable $exception) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $exception;
+    }
+}
+
+function softDeleteOrder(PDO $pdo, int $id, int $userId): bool
+{
+    $stmt = $pdo->prepare('UPDATE orders SET deleted_by = ?, deleted_at = CURRENT_TIMESTAMP
+                           WHERE id = ? AND deleted_at IS NULL');
+    $stmt->execute([$userId, $id]);
+    return $stmt->rowCount() === 1;
+}
+
+function deletedProducts(PDO $pdo): array
+{
+    $sql = "SELECT p.product_name, p.shade, p.finish, p.deleted_at,
+                   COALESCE(a.username, 'Unknown') AS added_by_name,
+                   COALESCE(d.username, 'Unknown') AS deleted_by_name
+            FROM products p
+            LEFT JOIN users a ON a.id = p.added_by
+            LEFT JOIN users d ON d.id = p.deleted_by
+            WHERE p.deleted_at IS NOT NULL ORDER BY p.deleted_at DESC";
+    return $pdo->query($sql)->fetchAll();
+}
+
+function deletedOrders(PDO $pdo): array
+{
+    $sql = "SELECT o.customer_name, o.customer_email, o.quantity, o.order_date, o.deleted_at,
+                   p.product_name, p.shade,
+                   COALESCE(a.username, 'Unknown') AS added_by_name,
+                   COALESCE(d.username, 'Unknown') AS deleted_by_name
+            FROM orders o
+            LEFT JOIN products p ON p.id = o.product_id
+            LEFT JOIN users a ON a.id = o.added_by
+            LEFT JOIN users d ON d.id = o.deleted_by
+            WHERE o.deleted_at IS NOT NULL ORDER BY o.deleted_at DESC";
+    return $pdo->query($sql)->fetchAll();
+}
+
+
+===== deleted.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+require_once __DIR__ . '/core/dbConfig.php';
+require_once __DIR__ . '/core/models.php';
+$products = deletedProducts($pdo);
+$orders = deletedOrders($pdo);
+function auditTimestamp(?string $value): string
+{
+    return $value ? date('M j, Y g:i A', strtotime($value)) : 'Unknown';
+}
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Deleted Records | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container">
+    <section class="page-heading"><p class="eyebrow">AUDIT HISTORY</p><h1>Deleted Records</h1><p class="subtitle">Soft-deleted inventory and orders are kept for record keeping.</p></section>
+    <section class="card"><div class="section-heading"><h2>Deleted Products <span class="count-pill"><?= count($products) ?></span></h2></div>
+        <?php if (!$products): ?><p class="empty-state">No deleted products.</p><?php else: ?>
+        <div class="table-wrap"><table><thead><tr><th>Product</th><th>Shade</th><th>Finish</th><th>Originally Added By</th><th>Deleted By</th><th>Deleted At</th></tr></thead><tbody>
+        <?php foreach ($products as $product): ?><tr><td><?= e($product['product_name']) ?></td><td><?= e($product['shade']) ?></td><td><?= e($product['finish']) ?></td><td><?= e($product['added_by_name']) ?></td><td><?= e($product['deleted_by_name']) ?></td><td><?= e(auditTimestamp($product['deleted_at'])) ?></td></tr><?php endforeach; ?>
+        </tbody></table></div><?php endif; ?>
+    </section>
+    <section class="card"><div class="section-heading"><h2>Deleted Orders <span class="count-pill"><?= count($orders) ?></span></h2></div>
+        <?php if (!$orders): ?><p class="empty-state">No deleted orders.</p><?php else: ?>
+        <div class="table-wrap"><table><thead><tr><th>Customer</th><th>Product</th><th>Quantity</th><th>Order Date</th><th>Originally Added By</th><th>Deleted By</th><th>Deleted At</th></tr></thead><tbody>
+        <?php foreach ($orders as $order): ?><tr><td><?= e($order['customer_name']) ?><small class="table-description"><?= e($order['customer_email']) ?></small></td><td><?= e($order['product_name'] ?? 'Unknown') ?> — <?= e($order['shade'] ?? 'Unknown') ?></td><td><?= (int) $order['quantity'] ?></td><td><?= e($order['order_date']) ?></td><td><?= e($order['added_by_name']) ?></td><td><?= e($order['deleted_by_name']) ?></td><td><?= e(auditTimestamp($order['deleted_at'])) ?></td></tr><?php endforeach; ?>
+        </tbody></table></div><?php endif; ?>
+    </section>
+</main></body></html>
+
+
+===== deleteorder.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+require_once __DIR__ . '/core/dbConfig.php';
+require_once __DIR__ . '/core/models.php';
+$id = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+$order = $id ? findOrder($pdo, $id) : null;
+if (!$order) {
+    header('Location: orders.php?error=error_missing');
+    exit;
+}
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Delete Order | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container narrow">
+    <section class="page-heading"><p class="eyebrow">CONFIRM ACTION</p><h1>Delete this order?</h1><p class="subtitle">The order will be hidden from the active list and kept in the audit history.</p></section>
+    <section class="card"><h2><?= e($order['customer_name']) ?></h2><p class="muted">Order #<?= (int) $order['id'] ?> · <?= (int) $order['quantity'] ?> items</p>
+        <form action="core/handleForms.php" method="post" class="button-row">
+            <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="order_delete"><input type="hidden" name="order_id" value="<?= (int) $order['id'] ?>">
+            <button class="button button-danger" type="submit">Delete Order</button><a class="button button-outline" href="orders.php">Cancel</a>
+        </form>
+    </section>
+</main></body></html>
+
+
+===== deleteproduct.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+require_once __DIR__ . '/core/dbConfig.php';
+require_once __DIR__ . '/core/models.php';
+$id = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+$product = $id ? findProduct($pdo, $id) : null;
+if (!$product) {
+    header('Location: index.php?error=error_missing');
+    exit;
+}
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Delete Product | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container narrow">
+    <section class="page-heading"><p class="eyebrow">CONFIRM ACTION</p><h1>Delete this lipstick?</h1><p class="subtitle">This hides the product and its active orders from the active lists while preserving them in the audit history.</p></section>
+    <section class="card"><h2><?= e($product['product_name']) ?> — <?= e($product['shade']) ?></h2><p class="muted"><?= e($product['finish']) ?> · ₱<?= e(number_format((float) $product['price'], 2)) ?></p>
+        <form action="core/handleForms.php" method="post" class="button-row">
+            <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="product_delete"><input type="hidden" name="product_id" value="<?= (int) $product['id'] ?>">
+            <button class="button button-danger" type="submit">Delete Product and Orders</button><a class="button button-outline" href="index.php">Cancel</a>
+        </form>
+    </section>
+</main></body></html>
+
+
+===== editorder.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+require_once __DIR__ . '/core/dbConfig.php';
+require_once __DIR__ . '/core/models.php';
+$id = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+$order = $id ? findOrder($pdo, $id) : null;
+if (!$order) {
+    header('Location: orders.php?error=error_missing');
+    exit;
+}
+$products = activeProducts($pdo);
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Edit Order | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container narrow">
+    <section class="page-heading"><p class="eyebrow">ORDER DETAILS</p><h1>Edit order</h1><p class="subtitle">Update the order for <?= e($order['customer_name']) ?>.</p></section>
+    <section class="card"><form action="core/handleForms.php" method="post" class="stack-form">
+        <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="order_update"><input type="hidden" name="order_id" value="<?= (int) $order['id'] ?>">
+        <label>Lipstick product<select name="product_id" required><?php foreach ($products as $product): ?><option value="<?= (int) $product['id'] ?>" <?= (int) $order['product_id'] === (int) $product['id'] ? 'selected' : '' ?>><?= e($product['product_name'] . ' — ' . $product['shade']) ?></option><?php endforeach; ?></select></label>
+        <label>Customer name<input name="customer_name" maxlength="120" required value="<?= e($order['customer_name']) ?>"></label>
+        <label>Customer email<input type="email" name="customer_email" maxlength="100" required value="<?= e($order['customer_email']) ?>"></label>
+        <label>Quantity<input type="number" name="quantity" min="1" max="1000000" required value="<?= (int) $order['quantity'] ?>"></label>
+        <label>Order date<input type="date" name="order_date" required value="<?= e($order['order_date']) ?>"></label>
+        <label>Status<select name="status"><?php foreach (['Pending', 'Paid', 'Fulfilled', 'Cancelled'] as $status): ?><option <?= $order['status'] === $status ? 'selected' : '' ?>><?= e($status) ?></option><?php endforeach; ?></select></label>
+        <div class="button-row"><button class="button" type="submit">Save Changes</button><a class="button button-outline" href="orders.php">Cancel</a></div>
+    </form></section>
+</main></body></html>
+
+
+===== editproduct.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+require_once __DIR__ . '/core/dbConfig.php';
+require_once __DIR__ . '/core/models.php';
+$id = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+$product = $id ? findProduct($pdo, $id) : null;
+if (!$product) {
+    header('Location: index.php?error=error_missing');
+    exit;
+}
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Edit Product | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container narrow">
+    <section class="page-heading"><p class="eyebrow">INVENTORY DETAILS</p><h1>Edit lipstick</h1><p class="subtitle">Update <?= e($product['product_name']) ?> in shade <?= e($product['shade']) ?>.</p></section>
+    <section class="card"><form action="core/handleForms.php" method="post" class="form-grid">
+        <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="product_update"><input type="hidden" name="product_id" value="<?= (int) $product['id'] ?>">
+        <label>Product name<input name="product_name" maxlength="120" required value="<?= e($product['product_name']) ?>"></label>
+        <label>Shade<input name="shade" maxlength="80" required value="<?= e($product['shade']) ?>"></label>
+        <label>Finish<select name="finish"><?php foreach (['Matte', 'Satin', 'Gloss', 'Cream'] as $finish): ?><option <?= $product['finish'] === $finish ? 'selected' : '' ?>><?= e($finish) ?></option><?php endforeach; ?></select></label>
+        <label>Price (₱)<input type="number" name="price" min="0" max="999999.99" step="0.01" required value="<?= e($product['price']) ?>"></label>
+        <label>Stock quantity<input type="number" name="stock" min="0" max="1000000" required value="<?= (int) $product['stock'] ?>"></label>
+        <label class="full-span">Description<textarea name="description" rows="3" maxlength="2000"><?= e($product['description']) ?></textarea></label>
+        <div class="full-span button-row"><button class="button" type="submit">Save Changes</button><a class="button button-outline" href="index.php">Cancel</a></div>
+    </form></section>
+</main></body></html>
+
+
+===== index.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+require_once __DIR__ . '/core/dbConfig.php';
+require_once __DIR__ . '/core/models.php';
+$products = activeProducts($pdo);
+$messages = [
+    'welcome' => 'You are signed in.',
+    'product_added' => 'Product added successfully.',
+    'product_updated' => 'Product updated successfully.',
+    'product_deleted' => 'Product and its active orders moved to deleted records.',
+    'order_added' => 'Order added successfully.',
+    'error_invalid' => 'Please check the information you entered.',
+    'error_duplicate' => 'That product name and shade or account is already in use.',
+    'error_missing' => 'The requested record could not be found.',
+    'error_general' => 'The request could not be completed. Please try again.',
+    'error_csrf' => 'The form expired. Please try again.',
+];
+$notice = $messages[requestCode(array_keys($messages))] ?? '';
+function productTimestamp(?string $value): string
+{
+    return $value ? date('M j, Y g:i A', strtotime($value)) : 'Unknown';
+}
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Products | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container">
+    <section class="page-heading"><p class="eyebrow">EUXCOS LIPSTICK SHOP</p><h1>Product collection</h1><p class="subtitle">Manage lipstick shades, stock, and customer orders.</p></section>
+    <?php if ($notice !== ''): ?><div class="notice"><?= e($notice) ?></div><?php endif; ?>
+    <section class="card">
+        <div class="section-heading"><div><p class="eyebrow">INVENTORY</p><h2>Add a Lipstick</h2></div></div>
+        <form action="core/handleForms.php" method="post" class="form-grid">
+            <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="product_create">
+            <label>Product name<input name="product_name" maxlength="120" required placeholder="Velvet Matte Lipstick"></label>
+            <label>Shade<input name="shade" maxlength="80" required placeholder="Rosewood"></label>
+            <label>Finish<select name="finish" required><option>Matte</option><option>Satin</option><option>Gloss</option><option>Cream</option></select></label>
+            <label>Price (₱)<input type="number" name="price" min="0" max="999999.99" step="0.01" required></label>
+            <label>Stock quantity<input type="number" name="stock" min="0" max="1000000" step="1" required></label>
+            <label class="full-span">Description<textarea name="description" rows="2" maxlength="2000"></textarea></label>
+            <div class="full-span"><button class="button" type="submit">Add Product</button></div>
+        </form>
+    </section>
+    <section class="card">
+        <div class="section-heading"><div><p class="eyebrow">SHOP INVENTORY</p><h2>All Products</h2></div><span class="count-pill"><?= count($products) ?> products</span></div>
+        <?php if (!$products): ?><p class="empty-state">No active lipstick products yet. Add one above.</p><?php else: ?>
+        <div class="table-wrap"><table><thead><tr><th>Product</th><th>Shade</th><th>Finish</th><th>Price</th><th>Stock</th><th>Orders</th><th>Added By</th><th>Last Updated By</th><th>Last Updated</th><th>Actions</th></tr></thead><tbody>
+        <?php foreach ($products as $product): ?><tr>
+            <td><strong><?= e($product['product_name']) ?></strong><?php if ($product['description']): ?><small class="table-description"><?= e($product['description']) ?></small><?php endif; ?></td>
+            <td><?= e($product['shade']) ?></td><td><?= e($product['finish']) ?></td><td>₱<?= e(number_format((float) $product['price'], 2)) ?></td><td><?= (int) $product['stock'] ?></td><td><?= (int) $product['order_count'] ?></td>
+            <td><?= e($product['added_by_name']) ?></td><td><?= e($product['last_updated_by_name']) ?></td><td><?= e(productTimestamp($product['last_updated'])) ?></td>
+            <td class="actions"><a href="editproduct.php?id=<?= (int) $product['id'] ?>">Edit</a><a class="danger-link" href="deleteproduct.php?id=<?= (int) $product['id'] ?>">Delete</a></td>
+        </tr><?php endforeach; ?>
+        </tbody></table></div><?php endif; ?>
+    </section>
+</main></body></html>
+
+
+===== login.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+if (isLoggedIn()) {
+    header('Location: index.php');
+    exit;
+}
+$messages = [
+    'registered' => 'Your account is registered. Please log in.',
+    'error_credentials' => 'The username/email or password is incorrect.',
+    'error_duplicate' => 'That username or email is already in use.',
+    'error_csrf' => 'The form expired. Please try again.',
+];
+$notice = $messages[requestCode(array_keys($messages))] ?? '';
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Login | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head>
+<body class="auth-page"><main class="auth-card">
+    <a class="brand auth-brand" href="login.php"><span class="brand-mark">EL</span><span>Euxcos Lipstick Shop<small>PRODUCT & ORDER MANAGER</small></span></a>
+    <p class="eyebrow">SHOP MANAGEMENT</p><h1>Welcome back</h1><p class="subtitle">Sign in to manage products and customer orders.</p>
+    <?php if ($notice !== ''): ?><div class="notice"><?= e($notice) ?></div><?php endif; ?>
+    <form action="core/handleForms.php" method="post" class="stack-form">
+        <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="login">
+        <label>Username or email<input name="login" required autocomplete="username"></label>
+        <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+        <button class="button" type="submit">Log in</button>
+    </form>
+    <p class="auth-switch">Need an account? <a href="register.php">Register here</a></p>
+</main></body></html>
+
+
+===== logout.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Logout | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container narrow">
+    <section class="page-heading"><p class="eyebrow">ACCOUNT</p><h1>Log out?</h1><p class="subtitle">You will need to sign in again to manage the shop.</p></section>
+    <section class="card"><form action="core/handleForms.php" method="post" class="button-row">
+        <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="logout">
+        <button class="button button-danger" type="submit">Log Out</button><a class="button button-outline" href="index.php">Cancel</a>
+    </form></section>
+</main></body></html>
+
+
+===== orders.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+requireLogin();
+require_once __DIR__ . '/core/dbConfig.php';
+require_once __DIR__ . '/core/models.php';
+$products = activeProducts($pdo);
+$orders = activeOrders($pdo);
+$messages = [
+    'order_added' => 'Order added successfully.',
+    'order_updated' => 'Order updated successfully.',
+    'order_deleted' => 'Order moved to deleted records.',
+    'error_invalid' => 'Please check the order details and select an active product.',
+    'error_duplicate' => 'The order could not be saved because of a conflicting value.',
+    'error_missing' => 'The requested order could not be found.',
+    'error_general' => 'The request could not be completed. Please try again.',
+    'error_csrf' => 'The form expired. Please try again.',
+];
+$notice = $messages[requestCode(array_keys($messages))] ?? '';
+function orderTimestamp(?string $value): string
+{
+    return $value ? date('M j, Y g:i A', strtotime($value)) : 'Unknown';
+}
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Orders | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head><body>
+<?php require __DIR__ . '/core/header.php'; ?>
+<main class="container">
+    <section class="page-heading"><p class="eyebrow">CUSTOMER ORDERS</p><h1>Order desk</h1><p class="subtitle">Record orders and connect each purchase to a lipstick product.</p></section>
+    <?php if ($notice !== ''): ?><div class="notice"><?= e($notice) ?></div><?php endif; ?>
+    <section class="card">
+        <div class="section-heading"><div><p class="eyebrow">NEW PURCHASE</p><h2>Add an Order</h2></div></div>
+        <?php if (!$products): ?><p class="empty-state">Add a product before creating an order.</p><?php else: ?>
+        <form action="core/handleForms.php" method="post" class="form-grid">
+            <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="order_create">
+            <label>Lipstick product<select name="product_id" required><option value="">Select a product</option><?php foreach ($products as $product): ?><option value="<?= (int) $product['id'] ?>"><?= e($product['product_name'] . ' — ' . $product['shade']) ?> (₱<?= e(number_format((float) $product['price'], 2)) ?>)</option><?php endforeach; ?></select></label>
+            <label>Customer name<input name="customer_name" maxlength="120" required></label>
+            <label>Customer email<input type="email" name="customer_email" maxlength="100" required></label>
+            <label>Quantity<input type="number" name="quantity" min="1" max="1000000" value="1" required></label>
+            <label>Order date<input type="date" name="order_date" value="<?= e(date('Y-m-d')) ?>" required></label>
+            <label>Status<select name="status" required><option>Pending</option><option>Paid</option><option>Fulfilled</option><option>Cancelled</option></select></label>
+            <div class="full-span"><button class="button" type="submit">Add Order</button></div>
+        </form><?php endif; ?>
+    </section>
+    <section class="card">
+        <div class="section-heading"><div><p class="eyebrow">ORDER HISTORY</p><h2>All Active Orders</h2></div><span class="count-pill"><?= count($orders) ?> orders</span></div>
+        <?php if (!$orders): ?><p class="empty-state">No active orders yet.</p><?php else: ?>
+        <div class="table-wrap"><table><thead><tr><th>Customer</th><th>Product</th><th>Shade</th><th>Qty</th><th>Order Date</th><th>Status</th><th>Added By</th><th>Last Updated By</th><th>Last Updated</th><th>Actions</th></tr></thead><tbody>
+        <?php foreach ($orders as $order): ?><tr>
+            <td><strong><?= e($order['customer_name']) ?></strong><small class="table-description"><?= e($order['customer_email']) ?></small></td>
+            <td><?= e($order['product_name']) ?></td><td><?= e($order['shade']) ?></td><td><?= (int) $order['quantity'] ?></td><td><?= e($order['order_date']) ?></td>
+            <td><span class="status-pill"><?= e($order['status']) ?></span></td><td><?= e($order['added_by_name']) ?></td><td><?= e($order['last_updated_by_name']) ?></td><td><?= e(orderTimestamp($order['last_updated'])) ?></td>
+            <td class="actions"><a href="editorder.php?id=<?= (int) $order['id'] ?>">Edit</a><a class="danger-link" href="deleteorder.php?id=<?= (int) $order['id'] ?>">Delete</a></td>
+        </tr><?php endforeach; ?>
+        </tbody></table></div><?php endif; ?>
+    </section>
+</main></body></html>
+
+
+===== register.php =====
+<?php
+require_once __DIR__ . '/core/auth.php';
+if (isLoggedIn()) {
+    header('Location: index.php');
+    exit;
+}
+$messages = [
+    'error_invalid' => 'Please check the information. Use a valid email and a password of at least 8 characters.',
+    'error_duplicate' => 'That username or email is already in use.',
+    'error_csrf' => 'The form expired. Please try again.',
+];
+$notice = $messages[requestCode(array_keys($messages))] ?? '';
+?>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Register | Euxcos Lipstick Shop</title><link rel="stylesheet" href="styles.css"></head>
+<body class="auth-page"><main class="auth-card auth-card-wide">
+    <a class="brand auth-brand" href="login.php"><span class="brand-mark">EL</span><span>Euxcos Lipstick Shop<small>PRODUCT & ORDER MANAGER</small></span></a>
+    <p class="eyebrow">CREATE AN ACCOUNT</p><h1>Join Euxcos</h1><p class="subtitle">Register to manage lipstick products and orders.</p>
+    <?php if ($notice !== ''): ?><div class="notice notice-error"><?= e($notice) ?></div><?php endif; ?>
+    <form action="core/handleForms.php" method="post" class="form-grid">
+        <input type="hidden" name="csrf_token" value="<?= e(csrfToken()) ?>"><input type="hidden" name="action" value="register">
+        <label>Username<input name="username" minlength="3" maxlength="50" required autocomplete="username"></label>
+        <label>Email<input type="email" name="email" maxlength="100" required autocomplete="email"></label>
+        <label>First name<input name="first_name" maxlength="100" required autocomplete="given-name"></label>
+        <label>Last name<input name="last_name" maxlength="100" required autocomplete="family-name"></label>
+        <label>Password<input type="password" name="password" minlength="8" required autocomplete="new-password"></label>
+        <label>Age<input type="number" name="age" min="1" max="120" required></label>
+        <label class="full-span">Address<input name="address" maxlength="255" autocomplete="street-address"></label>
+        <label>Phone<input name="phone" maxlength="30" autocomplete="tel"></label>
+        <div class="full-span"><button class="button" type="submit">Create Account</button></div>
+    </form>
+    <p class="auth-switch">Already registered? <a href="login.php">Log in</a></p>
+</main></body></html>
+
+
+===== sql\schema.sql =====
+CREATE DATABASE IF NOT EXISTS euxcos_lipstick_shop
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_unicode_ci;
+USE euxcos_lipstick_shop;
+
+CREATE TABLE IF NOT EXISTS users (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    username VARCHAR(50) NOT NULL,
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    email VARCHAR(100) NOT NULL,
+    password VARCHAR(255) NOT NULL,
+    address VARCHAR(255) NULL,
+    age TINYINT UNSIGNED NOT NULL,
+    phone VARCHAR(30) NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_users_username (username),
+    UNIQUE KEY uq_users_email (email)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS products (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    product_name VARCHAR(120) NOT NULL,
+    shade VARCHAR(80) NOT NULL,
+    finish ENUM('Matte', 'Satin', 'Gloss', 'Cream') NOT NULL,
+    price DECIMAL(8,2) NOT NULL,
+    stock INT UNSIGNED NOT NULL DEFAULT 0,
+    description VARCHAR(2000) NULL,
+    added_by INT UNSIGNED NULL,
+    last_updated_by INT UNSIGNED NULL,
+    deleted_by INT UNSIGNED NULL,
+    deleted_at TIMESTAMP NULL DEFAULT NULL,
+    last_updated TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_products_name_shade (product_name, shade),
+    KEY idx_products_deleted_at (deleted_at),
+    CONSTRAINT fk_products_added_by FOREIGN KEY (added_by) REFERENCES users (id),
+    CONSTRAINT fk_products_updated_by FOREIGN KEY (last_updated_by) REFERENCES users (id),
+    CONSTRAINT fk_products_deleted_by FOREIGN KEY (deleted_by) REFERENCES users (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS orders (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    product_id INT UNSIGNED NOT NULL,
+    customer_name VARCHAR(120) NOT NULL,
+    customer_email VARCHAR(100) NOT NULL,
+    quantity INT UNSIGNED NOT NULL,
+    order_date DATE NOT NULL,
+    status ENUM('Pending', 'Paid', 'Fulfilled', 'Cancelled') NOT NULL DEFAULT 'Pending',
+    added_by INT UNSIGNED NULL,
+    last_updated_by INT UNSIGNED NULL,
+    deleted_by INT UNSIGNED NULL,
+    deleted_at TIMESTAMP NULL DEFAULT NULL,
+    last_updated TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_orders_product_id (product_id),
+    KEY idx_orders_deleted_at (deleted_at),
+    CONSTRAINT fk_orders_product FOREIGN KEY (product_id) REFERENCES products (id),
+    CONSTRAINT fk_orders_added_by FOREIGN KEY (added_by) REFERENCES users (id),
+    CONSTRAINT fk_orders_updated_by FOREIGN KEY (last_updated_by) REFERENCES users (id),
+    CONSTRAINT fk_orders_deleted_by FOREIGN KEY (deleted_by) REFERENCES users (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+===== styles.css =====
+:root {
+    color-scheme: light;
+    --ink: #321b2b;
+    --muted: #826b7c;
+    --accent: #bd4d7b;
+    --accent-dark: #9f315e;
+    --line: #eadde5;
+    --surface: #fffdfd;
+    --danger: #c62850;
+    --serif: Georgia, "Times New Roman", serif;
+}
+* { box-sizing: border-box; }
+body {
+    min-height: 100vh;
+    margin: 0;
+    background:
+        radial-gradient(circle at 8% 12%, rgb(255 255 255 / 90%) 0 1px, transparent 2px) 0 0 / 31px 31px,
+        radial-gradient(circle at 86% 28%, rgb(255 255 255 / 82%) 0 1px, transparent 2px) 11px 9px / 41px 41px,
+        radial-gradient(ellipse at 92% 0%, #f5d7e4 0, transparent 34rem),
+        linear-gradient(135deg, #fcf4f7 0%, #f8eff4 50%, #f5eff7 100%);
+    color: #443441;
+    font: 15px/1.55 "Segoe UI", system-ui, Arial, sans-serif;
+}
+a { color: #a93c6b; text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 3px solid rgb(189 77 123 / 38%); outline-offset: 3px; }
+.topbar {
+    min-height: 74px;
+    padding: 14px max(22px, calc((100% - 1180px) / 2));
+    display: flex;
+    align-items: center;
+    gap: 30px;
+    background: rgb(255 253 253 / 94%);
+    border-bottom: 1px solid var(--line);
+    box-shadow: 0 8px 26px rgb(75 30 55 / 6%);
+    backdrop-filter: blur(12px);
+}
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-family: var(--serif); font-size: 17px; font-weight: 700; line-height: 1.15; white-space: nowrap; }
+.brand:hover { text-decoration: none; }
+.brand small { display: block; margin-top: 4px; color: var(--muted); font: 700 9px/1.3 "Segoe UI", system-ui, sans-serif; letter-spacing: .13em; }
+.brand-mark { display: grid; width: 40px; height: 40px; place-items: center; border: 1px solid rgb(255 255 255 / 78%); border-radius: 50%; background: linear-gradient(145deg, #f8c7dc, #ce6a9a 55%, #a84376); box-shadow: 0 4px 12px rgb(151 57 103 / 23%), inset 0 1px 5px rgb(255 255 255 / 55%); color: #fffafc; font-family: var(--serif); font-size: 15px; font-weight: 700; }
+.topbar nav { display: flex; gap: 20px; }
+.topbar nav a { color: #6b5264; font-size: 13px; font-weight: 650; }
+.account { margin-left: auto; display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.account strong { color: var(--ink); }
+.container { width: min(1180px, calc(100% - 40px)); margin: 42px auto 70px; }
+.container.narrow { width: min(720px, calc(100% - 36px)); }
+.page-heading { position: relative; margin: 0 0 26px; padding: 8px 0 8px 20px; border-left: 2px solid #d984aa; }
+.page-heading::after { position: absolute; top: 10px; left: -4px; width: 6px; height: 6px; border: 1px solid #fff; border-radius: 50%; background: #d984aa; box-shadow: 0 0 12px 3px rgb(217 132 170 / 55%); content: ""; }
+.eyebrow { margin: 0 0 7px; color: var(--accent-dark); font-size: 10px; font-weight: 800; letter-spacing: .18em; }
+h1, h2 { margin: 0; color: var(--ink); font-family: var(--serif); font-weight: 600; letter-spacing: -.025em; }
+h1 { font-size: clamp(32px, 4vw, 43px); line-height: 1.15; }
+h2 { font-size: 23px; }
+.subtitle { margin: 8px 0 0; color: var(--muted); }
+.card { position: relative; margin: 19px 0; padding: 25px; overflow: hidden; background: rgb(255 253 253 / 95%); border: 1px solid rgb(234 221 229 / 96%); border-radius: 18px; box-shadow: 0 12px 32px rgb(75 30 55 / 6%), 0 2px 6px rgb(75 30 55 / 3%); }
+.card::before { position: absolute; top: 0; right: 0; width: 110px; height: 76px; pointer-events: none; background: radial-gradient(circle at 78% 18%, rgb(255 255 255 / 95%) 0 1px, transparent 2px), radial-gradient(circle at 58% 43%, rgb(225 158 187 / 25%) 0 1px, transparent 2px), radial-gradient(ellipse at top right, rgb(250 234 241 / 75%), transparent 72%); content: ""; }
+.section-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 20px; }
+.section-heading .eyebrow { margin-bottom: 4px; }
+.count-pill, .status-pill { display: inline-flex; align-items: center; white-space: nowrap; padding: 5px 11px; border: 1px solid #f1d4e1; border-radius: 999px; background: linear-gradient(135deg, #fff4f8, #f9e5ee); color: #96385d; font-size: 12px; font-weight: 700; }
+.status-pill { background: #f5edf1; color: #695364; }
+label { display: grid; gap: 6px; color: #503c4b; font-size: 13px; font-weight: 650; }
+input, textarea, select {
+    width: 100%; min-height: 43px; padding: 10px 12px; border: 1px solid #d9c8d2; border-radius: 9px;
+    background: #fff; color: #382a35; font: inherit; outline: none;
+}
+textarea { resize: vertical; }
+input:focus, textarea:focus, select:focus { border-color: #cf7ca0; box-shadow: 0 0 0 3px rgb(189 77 123 / 12%); }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.form-grid .full-span { grid-column: 1 / -1; }
+.stack-form { display: grid; gap: 16px; }
+.button-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
+.inline-form { display: inline; margin: 0; }
+.button { display: inline-flex; min-height: 42px; justify-content: center; align-items: center; padding: 9px 17px; border: 1px solid #b64c7d; border-radius: 999px; background: linear-gradient(120deg, #cc6b98, #a63e71); box-shadow: 0 5px 13px rgb(166 62 113 / 20%), inset 0 1px 0 rgb(255 255 255 / 24%); color: #fff; font: inherit; font-weight: 700; cursor: pointer; text-decoration: none; transition: transform .18s ease, box-shadow .18s ease; }
+.button:hover { transform: translateY(-1px); border-color: var(--accent-dark); background: linear-gradient(120deg, #bf5b89, #963260); box-shadow: 0 8px 18px rgb(166 62 113 / 25%); text-decoration: none; }
+.button-outline { border-color: #e7cbd8; background: #fffafd; box-shadow: none; color: #684358; }
+.button-outline:hover { background: #fbedf3; color: #6f3651; }
+.button-danger { border-color: var(--danger); background: linear-gradient(120deg, #d35c70, #aa354f); }
+.button-danger:hover { border-color: #a91c40; background: #a91c40; }
+.button-small { min-height: 34px; padding: 6px 11px; font-size: 12px; }
+.table-wrap { width: 100%; overflow-x: auto; border: 1px solid #f1e4eb; border-radius: 12px; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th { padding: 12px; background: linear-gradient(100deg, #faedf3, #fff7fa); color: #826b7c; font-size: 10px; font-weight: 800; letter-spacing: .09em; text-transform: uppercase; white-space: nowrap; }
+td { padding: 13px 12px; border-bottom: 1px solid #f0e7ed; color: #665260; vertical-align: top; }
+tbody tr { transition: background-color .15s ease; }
+tbody tr:hover { background: #fff8fb; }
+tbody tr:last-child td { border-bottom: 0; }
+td strong { color: var(--ink); }
+.actions { white-space: nowrap; }
+.actions a { margin-right: 10px; font-size: 13px; font-weight: 650; }
+.actions .danger-link { color: var(--danger); }
+.table-description { display: block; max-width: 260px; margin-top: 3px; color: var(--muted); white-space: normal; }
+.notice { margin: 0 0 18px; padding: 12px 15px; border: 1px solid #efc7d7; border-radius: 10px; background: #fff1f6; color: #8d3158; }
+.notice-error { border-color: #f0c3ce; background: #fff1f2; color: #9c253e; }
+.empty-state, .muted { color: var(--muted); }
+.auth-page { position: relative; min-height: 100vh; display: grid; place-items: center; overflow: hidden; padding: 28px 18px; background: radial-gradient(circle at 16% 20%, rgb(255 255 255 / 95%) 0 1px, transparent 2px) 0 0 / 35px 35px, radial-gradient(circle at 80% 75%, rgb(255 255 255 / 85%) 0 1px, transparent 2px) 12px 7px / 43px 43px, radial-gradient(ellipse at 14% 12%, #f9dbe7 0, transparent 34rem), linear-gradient(135deg, #fcf3f6, #f5edf7); }
+.auth-card { position: relative; width: min(460px, 100%); padding: 36px; border: 1px solid rgb(255 255 255 / 85%); border-radius: 22px; background: rgb(255 253 253 / 95%); box-shadow: 0 22px 65px rgb(112 52 85 / 14%), 0 3px 12px rgb(112 52 85 / 5%); }
+.auth-card::before { position: absolute; top: 0; right: 0; width: 140px; height: 110px; border-radius: 0 22px 0 100%; background: radial-gradient(circle at 73% 24%, #fff 0 1px, transparent 2px), radial-gradient(circle at 56% 48%, rgb(255 255 255 / 92%) 0 1px, transparent 2px), linear-gradient(140deg, rgb(250 234 241 / 30%), rgb(239 186 208 / 45%)); content: ""; pointer-events: none; }
+.auth-card-wide { width: min(640px, 100%); }
+.auth-brand { margin-bottom: 28px; }
+.auth-switch { margin: 20px 0 0; text-align: center; color: var(--muted); font-size: 13px; }
+.auth-switch a { font-weight: 700; }
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+}
+@media (max-width: 900px) {
+    .topbar { flex-wrap: wrap; gap: 12px 22px; padding: 14px 20px; }
+    .account { margin-left: 0; }
+}
+@media (max-width: 620px) {
+    .topbar nav { order: 3; width: 100%; }
+    .account { margin-left: auto; }
+    .account > span { display: none; }
+    .container { width: min(100% - 24px, 1180px); margin-top: 26px; }
+    .container.narrow { width: min(100% - 24px, 720px); }
+    .card { padding: 18px; }
+    .form-grid { grid-template-columns: 1fr; }
+    .form-grid .full-span { grid-column: auto; }
+    .auth-card { padding: 26px 20px; }
+}
+
+
